@@ -106,6 +106,36 @@ export const CreateListingRequest = z
   })
   .meta({ id: "CreateListingRequest", description: "Rail B needs `ssh_public_key`; Rail A needs `installation_id` and `github_repo_id`." });
 
+/**
+ * FR-42. The `blocking[]` in a `409 listing_not_ready`, so an agent knows what to fix
+ * without parsing prose. Every value names a route or a field that resolves it.
+ */
+export const PublishBlockingReason = z
+  .enum(["no_release", "scan_pending", "scan_failed", "licence_block", "description_missing", "public_repo"])
+  .meta({
+    id: "PublishBlockingReason",
+    description:
+      "`no_release`: cut one with POST /api/listings/{id}/sync. `scan_pending`: a release is still being scanned — retry later. `scan_failed`: the scan finished and refused the release; the verdict is terminal, so cut a new version rather than retrying this one. `description_missing`: PATCH a description and a trigger hint (FR-51). `public_repo`: the repository has been made public since it was listed; make it private again (FR-10). `licence_block` is retained in this enum for compatibility but is no longer returned: a missing or unrecognised licence does not block publishing.",
+  });
+
+/**
+ * What is left to do, with the call that does it. `required` is exactly the `blocking[]`
+ * a publish would 409 with; `recommended` never blocks — today it is the licence, which
+ * buyers read before they pay (DECISIONS.md, "The licence gate is a signal, not a gate").
+ * On create, single-listing GET, PATCH and sync; not on the list route.
+ */
+export const NextSteps = z
+  .object({
+    ready_to_publish: z.boolean(),
+    required: z.array(z.object({ code: PublishBlockingReason, action: z.string() })),
+    recommended: z.array(z.object({ code: z.enum(["licence_unchecked", "licence_missing", "licence_unrecognised"]), action: z.string() })),
+  })
+  .meta({
+    id: "NextSteps",
+    description:
+      "`ready_to_publish` is true when POST /publish would succeed now (false once live). `required` blocks publishing; `recommended` does not. `licence_unchecked`: no version cut yet, so include a LICENSE in the commit you tag. `licence_missing`: no LICENSE file; buyers see 'no licence — no rights granted'. `licence_unrecognised`: a file exists but is not a standard SPDX text.",
+  });
+
 export const CreateListingResponse = z
   .object({
     listing_id: z.uuid(),
@@ -119,6 +149,7 @@ export const CreateListingResponse = z
     default_branch: z.string().optional(),
     pricing: PricingBlock,
     endpoints: ListingEndpoints,
+    next_steps: NextSteps,
   })
   .meta({ id: "CreateListingResponse" });
 
@@ -180,6 +211,8 @@ export const ListingResponse = z
     created_at: IsoDateTime,
     published_at: IsoDateTime.nullable(),
     retired_at: IsoDateTime.nullable(),
+    /** On GET /api/listings/:id and PATCH only; absent from the list route. */
+    next_steps: NextSteps.optional(),
   })
   .meta({ id: "Listing" });
 
@@ -215,6 +248,8 @@ export const SyncRequest = z
 
 export const SyncResponse = z
   .object({
+    /** Read after the cut, so it reflects this version's scan and licence. */
+    next_steps: NextSteps,
     release_id: z.uuid(),
     version: SemVer,
     scan: ScanStatus,
@@ -223,18 +258,6 @@ export const SyncResponse = z
     created_at: IsoDateTime,
   })
   .meta({ id: "SyncResponse" });
-
-/**
- * FR-42. The `blocking[]` in a `409 listing_not_ready`, so an agent knows what to fix
- * without parsing prose. Every value names a route or a field that resolves it.
- */
-export const PublishBlockingReason = z
-  .enum(["no_release", "scan_pending", "scan_failed", "licence_block", "description_missing", "public_repo"])
-  .meta({
-    id: "PublishBlockingReason",
-    description:
-      "`no_release`: cut one with POST /api/listings/{id}/sync. `scan_pending`: a release is still being scanned — retry later. `scan_failed`: the scan finished and refused the release; the verdict is terminal, so cut a new version rather than retrying this one. `description_missing`: PATCH a description and a trigger hint (FR-51). `public_repo`: the repository has been made public since it was listed; make it private again (FR-10). `licence_block` is retained in this enum for compatibility but is no longer returned: a missing or unrecognised licence does not block publishing.",
-  });
 
 export const PublishResponse = z
   .object({ listing_id: z.uuid(), status: ListingStatus, endpoints: ListingEndpoints, published_at: IsoDateTime })

@@ -23,7 +23,7 @@ export const RECOVERY: Partial<Record<keyof typeof ERRORS, string>> = {
   authorization_mismatch: "The signed amount, listing or version does not match the quote. Take a fresh 402.",
   price_changed: "A fresh 402 is attached to the response. Sign that one.",
   sanctioned_counterparty: "No retry will succeed. Contact the abuse address if you believe this is wrong.",
-  listing_not_ready: "The `blocking` array names what is missing. Fix each, then publish again.",
+  listing_not_ready: "The `blocking` array names what is missing, and `next_steps.required[].action` names the call that fixes each. Fix them, then publish again. `next_steps.recommended` (the licence) does not block, but fix it too.",
   // Retained for the published error catalogue; no route has emitted it since the
   // licence gate came off (2026-09-02).
   licence_block: "No longer returned. A missing or unrecognised licence does not block publishing or selling.",

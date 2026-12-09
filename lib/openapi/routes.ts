@@ -26,6 +26,7 @@ import {
   ListingListResponse,
   ListingResponse,
   Manifest,
+  NextSteps,
   PublishBlockingReason,
   PatchListingRequest,
   PaymentRequiredBody,
@@ -420,7 +421,7 @@ registerRoute({
       status: 409,
       description: "Not ready. `details.blocking[]` lists every unmet requirement.",
       schema: z
-        .object({ code: z.literal("listing_not_ready"), message: z.string(), docs_url: z.string(), details: z.object({ blocking: z.array(PublishBlockingReason) }) })
+        .object({ code: z.literal("listing_not_ready"), message: z.string(), docs_url: z.string(), details: z.object({ blocking: z.array(PublishBlockingReason), next_steps: NextSteps }) })
         .meta({ id: "ListingNotReady" }),
     },
   ],

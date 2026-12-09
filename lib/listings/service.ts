@@ -61,6 +61,7 @@ import {
 } from "@/lib/schemas";
 import { removeArtifact } from "@/lib/storage";
 import { endpointsFor, latestReleaseView, listingView, statusOf } from "./view";
+import { nextStepsFrom, publishBlockersFrom, type NextSteps, type PublishBlocking } from "./next-steps";
 import { notifyIndexNow } from "@/lib/indexnow";
 
 /** D2c. Three unpublished listings per creator; the cap is the anti-spam mechanism. */
@@ -73,7 +74,7 @@ export const MAX_UNPUBLISHED_LISTINGS = 3;
  */
 export const MAX_HOSTED_REPOS_PER_UNPUBLISHED_LISTING = 1;
 
-export type PublishBlocking = "no_release" | "scan_pending" | "scan_failed" | "licence_block" | "description_missing" | "public_repo";
+export type { NextSteps, PublishBlocking } from "./next-steps";
 
 // ---------------------------------------------------------------------------
 // Loading and ownership
@@ -177,7 +178,7 @@ async function recordEvent(name: string, listingId: string, keyKind: ApiKeyKind,
 
 export type CreatedListing = ReturnType<typeof createListingResponse>;
 
-function createListingResponse(listing: ListingRow, handle: string, remote: string | null, fingerprints: string[] | null, defaultBranch: string | null) {
+function createListingResponse(listing: ListingRow, handle: string, remote: string | null, fingerprints: string[] | null, defaultBranch: string | null, nextSteps: NextSteps) {
   const view = listingView(listing, handle, null);
   return {
     listing_id: listing.id,
@@ -190,6 +191,7 @@ function createListingResponse(listing: ListingRow, handle: string, remote: stri
     default_branch: defaultBranch ?? undefined,
     pricing: view.pricing,
     endpoints: view.endpoints,
+    next_steps: nextSteps,
   };
 }
 
@@ -277,7 +279,10 @@ export async function createListing(creator: AuthedCreator, input: CreateListing
     priceMicro: toMicro(listing.price_micro),
   });
 
-  return createListingResponse(listing, creator.handle, remote, fingerprints, defaultBranch);
+  // A new listing has no release and a Rail B repo is private by construction, so this
+  // needs no reads; Rail A visibility was checked a moment ago by resolveRailARepo.
+  const nextSteps = nextStepsFrom({ listing, releases: [], repoPublic: false });
+  return createListingResponse(listing, creator.handle, remote, fingerprints, defaultBranch, nextSteps);
 }
 
 /**
@@ -489,10 +494,11 @@ async function rollbackProvisioning(provisioned: { org: string; name: string; de
  */
 export async function getListing(creator: CreatorRow, listingId: string) {
   const listing = await loadOwnedListing(creator, listingId);
-  const [latest, newest] = await Promise.all([latestPassingRelease(listing.id), newestRelease(listing.id)]);
+  const [latest, newest, nextSteps] = await Promise.all([latestPassingRelease(listing.id), newestRelease(listing.id), nextStepsFor(listing)]);
   const view = listingView(listing, creator.handle, latest);
   return {
     ...view,
+    next_steps: nextSteps,
     latest_release: view.latest_release ? { ...view.latest_release, scan_report: creatorScanReport(latest) } : null,
     newest_release:
       newest && newest.id !== latest?.id
@@ -566,7 +572,8 @@ export async function patchListing(creator: CreatorRow, listingId: string, input
   if (error) throw error;
 
   const updated = data as ListingRow;
-  return listingView(updated, creator.handle, await latestPassingRelease(updated.id));
+  const [latest, nextSteps] = await Promise.all([latestPassingRelease(updated.id), nextStepsFor(updated)]);
+  return { ...listingView(updated, creator.handle, latest), next_steps: nextSteps };
 }
 
 // ---------------------------------------------------------------------------
@@ -574,8 +581,9 @@ export async function patchListing(creator: CreatorRow, listingId: string, input
 // ---------------------------------------------------------------------------
 
 /**
- * FR-42. `draft → live` needs a passing release, a resale-compatible licence and a
- * description. Everything that is missing comes back at once in `blocking[]`: an agent
+ * FR-42. `draft → live` needs a passing release and a description; the licence is
+ * recommended, not required (DECISIONS.md, 2026-09-02). Everything that is missing comes
+ * back at once in `blocking[]`, with the call that fixes each in `next_steps`: an agent
  * that has to discover the requirements one 409 at a time is an agent that gives up.
  */
 export async function publishListing(creator: AuthedCreator, listingId: string) {
@@ -597,11 +605,14 @@ export async function publishListing(creator: AuthedCreator, listingId: string) 
     throw new ApiError("paused");
   }
 
-  const blocking = await publishBlockers(listing);
-  if (blocking.length > 0) {
+  const steps = await nextStepsFor(listing);
+  if (steps.required.length > 0) {
+    const blocking = steps.required.map((s) => s.code);
     throw new ApiError("listing_not_ready", {
+      // The message stays terse: the dashboard prints it to a human. The calls that fix
+      // each item are in details.next_steps for an agent.
       message: `This listing cannot go live yet: ${blocking.join(", ")}.`,
-      details: { blocking },
+      details: { blocking, next_steps: steps },
     });
   }
 
@@ -625,39 +636,26 @@ export async function publishListing(creator: AuthedCreator, listingId: string) 
 
 /** Every reason this listing is not sellable, in the order a creator would fix them. */
 export async function publishBlockers(listing: ListingRow): Promise<PublishBlocking[]> {
-  const blocking: PublishBlocking[] = [];
+  return publishBlockersFrom(await nextStepsInput(listing));
+}
 
-  const { data, error } = await db().from("release").select("*").eq("listing_id", listing.id);
+/** `next_steps` on every single-listing response (lib/listings/next-steps.ts). */
+export async function nextStepsFor(listing: ListingRow): Promise<NextSteps> {
+  return nextStepsFrom(await nextStepsInput(listing));
+}
+
+/**
+ * The reads both of the above need. Visibility is asked of GitHub only for a Rail A
+ * draft: once live, FR-10's check has already been passed and `required` is empty.
+ */
+async function nextStepsInput(listing: ListingRow) {
+  const draft = !listing.published_at && !listing.retired_at;
+  const [{ data, error }, repoPublic] = await Promise.all([
+    db().from("release").select("scan").eq("listing_id", listing.id),
+    draft ? repoWentPublic(listing) : Promise.resolve(false),
+  ]);
   if (error) throw error;
-  const releases = (data as ReleaseRow[] | null) ?? [];
-
-  // `scan_pending` and `scan_failed` are two different instructions, and until 2026-09-01
-  // this said `scan_pending` for both. A terminal `fail` reported as "still scanning" tells
-  // an agent to wait for something that will never happen, and tells a creator the one
-  // thing that is not true — that there is nothing to do yet. `fail` is terminal (§12), so
-  // the answer is a new version, not a retry. The dashboard has always drawn the
-  // distinction (lib/web/loaders.ts); this is the API catching up to it.
-  if (releases.length === 0) blocking.push("no_release");
-  else if (!releases.some((r) => r.scan === "pass")) {
-    blocking.push(releases.some((r) => r.scan === "fail") ? "scan_failed" : "scan_pending");
-  }
-
-  // The licence does not block publish. FR-42 required `pass` until 2026-09-02, when the
-  // founder took the gate off for the first release: the verdict is still computed on
-  // every cut and still shown on the manifest and the dashboard, but it stops preventing
-  // anything (DECISIONS.md, "The licence gate is a signal, not a gate"). What it never
-  // did was establish that the seller *owns* the code, which is the exposure D4 bounds —
-  // so what it bought was never worth the listings it refused.
-
-  // FR-51: both are required, and both are badged self_reported on the manifest.
-  if (!listing.description || !listing.trigger_hint) blocking.push("description_missing");
-
-  // FR-10: private only. Creation checked it; publish checks it again because
-  // visibility belongs to the repository, not to the listing, and a creator can flip it
-  // in the minutes between the two.
-  if (await repoWentPublic(listing)) blocking.push("public_repo");
-
-  return blocking;
+  return { listing, releases: (data as Pick<ReleaseRow, "scan">[] | null) ?? [], repoPublic };
 }
 
 /**
@@ -821,7 +819,10 @@ export async function syncListing(creator: CreatorRow, listingId: string, input:
   if (!result.ok) throw releaseErrorFor(result.code, result.message);
 
   const release = result.release;
+  // Re-read: the cut has just written the licence verdict onto the listing.
+  const nextSteps = await nextStepsFor(await loadOwnedListing(creator, listingId));
   return {
+    next_steps: nextSteps,
     release_id: release.id,
     version: release.version,
     scan: release.scan,

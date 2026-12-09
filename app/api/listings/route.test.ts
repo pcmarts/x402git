@@ -88,6 +88,10 @@ describe("POST /api/listings — Rail A (FR-3, FR-8)", () => {
     expect(body.pricing.presets.price).toEqual(["1000000", "5000000", "9000000", "19000000"]);
     expect(body.pricing.defaults.price_micro).toBe("9000000");
     expect(body.pricing.platform_fee_bps).toBe(1000);
+    // A new listing is told, in the create response, what stands between it and live.
+    expect(body.next_steps.ready_to_publish).toBe(false);
+    expect(body.next_steps.required.map((s: { code: string }) => s.code)).toContain("no_release");
+    expect(body.next_steps.recommended.map((s: { code: string }) => s.code)).toEqual(["licence_unchecked"]);
     expect(body.endpoints.resource_endpoint).toBe("http://localhost:3000/api/r/a1b2c3/humanizer");
     expect(body.endpoints.label_endpoint).toBe("http://localhost:3000/api/label/a1b2c3/humanizer");
     expect(body.remote).toBeNull();
